@@ -6,16 +6,19 @@ while read local_ref local_sha remote_ref remote_sha; do
   [[ "$remote_ref" == "refs/heads/main" ]] || continue
   [[ "$local_sha" == "0000000000000000000000000000000000000000" ]] && continue
 
-  VERSION=$(ruby -e "require_relative 'lib/rest_requestor/version'; puts RestRequestor::VERSION" 2>/dev/null)
+  # Check the commit being pushed, not the checked-out branch or working tree, so
+  # pushing main from another branch (e.g. develop) is judged correctly.
+  VERSION=$(git show "${local_sha}:lib/rest_requestor/version.rb" 2>/dev/null |
+    sed -n -E 's/^[[:space:]]*VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' | head -n 1)
 
   if [[ -z "$VERSION" ]]; then
-    echo "pre-push: could not read VERSION from lib/rest_requestor/version.rb" >&2
+    echo "pre-push: could not read VERSION from lib/rest_requestor/version.rb in ${local_sha:0:7}" >&2
     exit 1
   fi
 
   TAG="v${VERSION}"
 
-  if ! git tag --points-at HEAD | grep -q "^${TAG}$"; then
+  if ! git tag --points-at "$local_sha" | grep -q "^${TAG}$"; then
     echo "" >&2
     echo "pre-push: cannot push main without tagging the release first." >&2
     echo "" >&2
