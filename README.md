@@ -113,6 +113,7 @@ Each error carries what a caller needs to decide what to do next:
 
 | Method | Value |
 |---|---|
+| `uri`, `verb` | The request |
 | `status` | HTTP status code; `nil` for a `ConnectionError` |
 | `retry_after` | The response's `Retry-After` in seconds, or `nil` |
 | `attempts` | Requests made, including retries |

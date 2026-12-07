@@ -244,6 +244,8 @@ class TestRestRequestor < Minitest::Test
     stub_responses(rr, 502)
     err = assert_raises(RestRequestor::ServerError) { rr.request("https://example.com/x", :get) }
     assert_equal 502, err.status
+    assert_equal "https://example.com/x", err.uri
+    assert_equal :get, err.verb
     assert_nil err.retry_after
     assert_equal 1, err.attempts
   end

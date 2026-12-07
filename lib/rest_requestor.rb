@@ -9,12 +9,15 @@ require_relative "rest_requestor/config"
 
 class RestRequestor
   # Every error for a request carries what a caller needs to decide whether or when to try
-  # again: the HTTP status (nil for a connection failure), the response's Retry-After in
-  # seconds (if it gave one), how many attempts were made, and how long they took.
+  # again: the request's uri and verb, the HTTP status (nil for a connection failure), the
+  # response's Retry-After in seconds (if it gave one), how many attempts were made, and
+  # how long they took.
   class StandardError < StandardError
-    attr_reader :status, :retry_after, :attempts, :elapsed
+    attr_reader :uri, :verb, :status, :retry_after, :attempts, :elapsed
 
     def initialize(uri, verb, resp, params = {}, msg: nil, attempts: 1, elapsed: nil)
+      @uri = uri
+      @verb = verb
       @status = resp&.code&.to_i
       @retry_after = RestRequestor.retry_after_seconds(resp)
       @attempts = attempts
