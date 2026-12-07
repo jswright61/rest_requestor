@@ -13,18 +13,26 @@ class TestRestRequestor < Minitest::Test
     @rr = RestRequestor.new(user_agent: "TestSuite/1.0")
   end
 
-  # Stubs the network and sleep: each request gets the next of `codes` (the last one
-  # repeats). Returns the list of verbs sent and the list of pauses.
-  def stub_responses(rr, *codes, headers: {})
+  # Stubs the network, the clock and sleep: each request gets the next of `outcomes` (the
+  # last one repeats), an HTTP status code or an exception class to raise. Sleeping
+  # advances the clock. Returns the list of verbs sent and the list of pauses.
+  def stub_responses(rr, *outcomes, headers: {})
     sent = []
     pauses = []
+    clock = [0.0]
+    rr.define_singleton_method(:monotonic_now) { clock[0] }
+    rr.define_singleton_method(:sleep) do |secs|
+      pauses << secs
+      clock[0] += secs
+    end
     rr.define_singleton_method(:exec_req) do |_uri, verb, *|
       sent << verb
-      code = codes[[sent.size - 1, codes.size - 1].min]
-      body = (code == 200) ? '{"ok":true}' : '{"error":"boom"}'
-      @resp = FakeResponse.new(code.to_s, "Status #{code}", body, {"Content-Type" => "application/json"}.merge(headers))
+      outcome = outcomes[[sent.size - 1, outcomes.size - 1].min]
+      raise outcome, "stubbed #{outcome}" if outcome.is_a?(Class)
+
+      body = (outcome == 200) ? '{"ok":true}' : '{"error":"boom"}'
+      @resp = FakeResponse.new(outcome.to_s, "Status #{outcome}", body, {"Content-Type" => "application/json"}.merge(headers))
     end
-    rr.define_singleton_method(:sleep) { |secs| pauses << secs }
     [sent, pauses]
   end
 
@@ -33,8 +41,7 @@ class TestRestRequestor < Minitest::Test
   end
 
   def test_default_options
-    assert_equal 7, @rr.options[:max_retries]
-    assert_equal 2, @rr.options[:max_server_error_retries]
+    assert_equal 300, @rr.options[:retry_time_limit]
     assert_equal 10, @rr.options[:open_timeout]
     assert_equal 30, @rr.options[:read_timeout]
     assert_equal "https://example.com", @rr.options[:proxy_probe_uri]
@@ -43,8 +50,8 @@ class TestRestRequestor < Minitest::Test
   end
 
   def test_custom_options_override_defaults
-    rr = RestRequestor.new(user_agent: "Test/1.0", max_retries: 3, skip_proxy: false)
-    assert_equal 3, rr.options[:max_retries]
+    rr = RestRequestor.new(user_agent: "Test/1.0", retry_time_limit: 60, skip_proxy: false)
+    assert_equal 60, rr.options[:retry_time_limit]
     assert_equal false, rr.options[:skip_proxy]
   end
 
@@ -104,12 +111,40 @@ class TestRestRequestor < Minitest::Test
     end
   end
 
-  def test_raises_server_error_after_max_server_error_retries
+  def test_503_retries_on_any_verb
+    sent, _ = stub_responses(@rr, 503, 200)
+    assert_equal({"ok" => true}, @rr.request("https://example.com/x", :post, j_params: {a: 1}))
+    assert_equal 2, sent.size
+  end
+
+  def test_retries_stop_at_the_time_limit
     sent, pauses = stub_responses(@rr, 500)
     err = assert_raises(RestRequestor::ServerError) { @rr.request("https://example.com/x", :get) }
+    assert_operator pauses.sum, :<=, 300
+    assert_equal sent.size, pauses.size + 1
+    assert_operator sent.size, :>=, 6
+    assert_equal sent.size, err.attempts
+    assert_in_delta pauses.sum, err.elapsed
     assert_match(/Resp: 500/, err.message)
-    assert_equal 3, sent.size
-    assert_equal 2, pauses.size
+    assert_match(/Attempts: #{sent.size} in/, err.message)
+  end
+
+  def test_503_raises_service_unavailable_at_the_time_limit
+    rr = RestRequestor.new(user_agent: "TestSuite/1.0", retry_time_limit: 20)
+    _, pauses = stub_responses(rr, 503)
+    err = assert_raises(RestRequestor::ServiceUnavailableError) { rr.request("https://example.com/x", :get) }
+    assert_operator pauses.sum, :<=, 20
+    assert_equal 503, err.status
+  end
+
+  def test_zero_time_limit_disables_retries
+    rr = RestRequestor.new(user_agent: "TestSuite/1.0", retry_time_limit: 0)
+    sent, pauses = stub_responses(rr, 503, 200)
+    err = assert_raises(RestRequestor::ServiceUnavailableError) { rr.request("https://example.com/x", :get) }
+    assert_equal 1, sent.size
+    assert_empty pauses
+    assert_equal 1, err.attempts
+    refute_match(/Attempts:/, err.message)
   end
 
   def test_post_and_patch_raise_on_500_without_retrying
@@ -122,48 +157,95 @@ class TestRestRequestor < Minitest::Test
     end
   end
 
-  def test_zero_max_server_error_retries_disables_retry
-    rr = RestRequestor.new(user_agent: "TestSuite/1.0", max_server_error_retries: 0)
-    sent, _ = stub_responses(rr, 500, 200)
-    assert_raises(RestRequestor::ServerError) { rr.request("https://example.com/x", :get) }
-    assert_equal 1, sent.size
-  end
-
   def test_other_5xx_raises_server_error_without_retrying
     sent, _ = stub_responses(@rr, 501, 200)
     assert_raises(RestRequestor::ServerError) { @rr.request("https://example.com/x", :get) }
     assert_equal 1, sent.size
   end
 
-  def test_4xx_still_raises_plain_standard_error
-    stub_responses(@rr, 400)
+  def test_4xx_raises_plain_standard_error_without_retrying
+    sent, _ = stub_responses(@rr, 400, 200)
     err = assert_raises(RestRequestor::StandardError) { @rr.request("https://example.com/x", :get) }
     refute_kind_of RestRequestor::ServerError, err
+    assert_equal 400, err.status
+    assert_equal 1, sent.size
   end
 
-  def test_server_error_retry_honors_retry_after_header
-    _, pauses = stub_responses(@rr, 500, 200, headers: {"Retry-After" => "4"})
+  def test_404_and_429_raise_their_own_errors
+    stub_responses(@rr, 404)
+    assert_raises(RestRequestor::NotFoundError) { @rr.request("https://example.com/x", :get) }
+    rr = RestRequestor.new(user_agent: "TestSuite/1.0")
+    sent, _ = stub_responses(rr, 429, 200)
+    assert_raises(RestRequestor::RateLimitError) { rr.request("https://example.com/x", :get) }
+    assert_equal 1, sent.size
+  end
+
+  def test_retry_honors_retry_after_header
+    _, pauses = stub_responses(@rr, 503, 200, headers: {"Retry-After" => "4"})
     @rr.request("https://example.com/x", :get)
     assert_equal [4], pauses
   end
 
-  def test_server_error_retry_caps_retry_after
-    _, pauses = stub_responses(@rr, 500, 200, headers: {"Retry-After" => "600"})
-    @rr.request("https://example.com/x", :get)
-    assert_equal [RestRequestor::MAX_RETRY_AFTER], pauses
+  def test_retry_after_past_the_limit_raises_at_once
+    sent, pauses = stub_responses(@rr, 503, 200, headers: {"Retry-After" => "600"})
+    err = assert_raises(RestRequestor::ServiceUnavailableError) { @rr.request("https://example.com/x", :get) }
+    assert_equal 1, sent.size
+    assert_empty pauses
+    assert_equal 600, err.retry_after
   end
 
-  def test_server_error_retry_ignores_http_date_retry_after
+  def test_ignores_http_date_retry_after
     _, pauses = stub_responses(@rr, 500, 200, headers: {"Retry-After" => "Wed, 21 Oct 2026 07:28:00 GMT"})
     @rr.request("https://example.com/x", :get)
     assert_equal 1, pauses.size
     assert_operator pauses.first, :>=, 2
   end
 
-  def test_503_retries_do_not_use_up_server_error_retries
-    sent, _ = stub_responses(@rr, 503, 500, 500, 200)
+  def test_retries_connection_failures_on_any_verb
+    [SocketError, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Net::OpenTimeout].each do |klass|
+      rr = RestRequestor.new(user_agent: "TestSuite/1.0")
+      sent, _ = stub_responses(rr, klass, 200)
+      assert_equal({"ok" => true}, rr.request("https://example.com/x", :post, j_params: {a: 1}))
+      assert_equal 2, sent.size, klass.name
+    end
+  end
+
+  def test_read_timeout_retries_only_idempotent_verbs
+    sent, _ = stub_responses(@rr, Net::ReadTimeout, 200)
     assert_equal({"ok" => true}, @rr.request("https://example.com/x", :get))
-    assert_equal 4, sent.size
+    assert_equal 2, sent.size
+
+    rr = RestRequestor.new(user_agent: "TestSuite/1.0")
+    sent, _ = stub_responses(rr, Net::ReadTimeout, 200)
+    err = assert_raises(RestRequestor::ConnectionError) { rr.request("https://example.com/x", :post, j_params: {a: 1}) }
+    assert_equal 1, sent.size
+    assert_kind_of Net::ReadTimeout, err.cause
+  end
+
+  def test_connection_failure_raises_connection_error_at_the_limit
+    rr = RestRequestor.new(user_agent: "TestSuite/1.0", retry_time_limit: 30)
+    sent, _ = stub_responses(rr, SocketError)
+    err = assert_raises(RestRequestor::ConnectionError) { rr.request("https://example.com/x", :get) }
+    assert_kind_of SocketError, err.cause
+    assert_nil err.status
+    assert_equal sent.size, err.attempts
+    assert_match(/SocketError: stubbed SocketError/, err.message)
+  end
+
+  def test_other_exceptions_propagate_unwrapped
+    stub_responses(@rr, OpenSSL::SSL::SSLError)
+    assert_raises(OpenSSL::SSL::SSLError) { @rr.request("https://example.com/x", :get) }
+  end
+
+  def test_errors_carry_status_and_attempts
+    stub_responses(@rr, 502, 502, 200)
+    assert_equal({"ok" => true}, @rr.request("https://example.com/x", :get))
+    rr = RestRequestor.new(user_agent: "TestSuite/1.0", retry_time_limit: 0)
+    stub_responses(rr, 502)
+    err = assert_raises(RestRequestor::ServerError) { rr.request("https://example.com/x", :get) }
+    assert_equal 502, err.status
+    assert_nil err.retry_after
+    assert_equal 1, err.attempts
   end
 
   def test_server_error_inherits_standard_error
@@ -182,8 +264,12 @@ class TestRestRequestor < Minitest::Test
     assert RestRequestor::NotFoundError.ancestors.include?(RestRequestor::StandardError)
   end
 
-  def test_service_unavailable_error_inherits_standard_error
-    assert RestRequestor::ServiceUnavailableError.ancestors.include?(RestRequestor::StandardError)
+  def test_service_unavailable_error_is_a_server_error
+    assert RestRequestor::ServiceUnavailableError < RestRequestor::ServerError
+  end
+
+  def test_connection_error_inherits_standard_error
+    assert RestRequestor::ConnectionError < RestRequestor::StandardError
   end
 
   def test_too_many_redirects_error_inherits_ruby_standard_error
@@ -208,21 +294,16 @@ class TestRestRequestorConfig < Minitest::Test
     assert_equal "MyApp/#{RestRequestor::VERSION}", result[:user_agent]
   end
 
-  def test_parse_sets_max_retries
-    result = RestRequestor::Config.parse("max_retries" => 3)
-    assert_equal 3, result[:max_retries]
+  def test_parse_sets_retry_time_limit
+    assert_equal 60.0, RestRequestor::Config.parse("retry_time_limit" => 60)[:retry_time_limit]
   end
 
-  def test_parse_sets_max_server_error_retries
-    assert_equal 4, RestRequestor::Config.parse("max_server_error_retries" => 4)[:max_server_error_retries]
+  def test_parse_allows_zero_retry_time_limit
+    assert_equal 0.0, RestRequestor::Config.parse("retry_time_limit" => 0)[:retry_time_limit]
   end
 
-  def test_parse_allows_zero_max_server_error_retries
-    assert_equal 0, RestRequestor::Config.parse("max_server_error_retries" => 0)[:max_server_error_retries]
-  end
-
-  def test_parse_ignores_negative_max_server_error_retries
-    refute RestRequestor::Config.parse("max_server_error_retries" => -1).key?(:max_server_error_retries)
+  def test_parse_ignores_negative_retry_time_limit
+    refute RestRequestor::Config.parse("retry_time_limit" => -1).key?(:retry_time_limit)
   end
 
   def test_parse_sets_open_timeout
@@ -245,8 +326,7 @@ class TestRestRequestorConfig < Minitest::Test
   end
 
   def test_parse_ignores_zero_or_negative_numeric_values
-    result = RestRequestor::Config.parse("max_retries" => 0, "open_timeout" => -1, "read_timeout" => 0)
-    refute result.key?(:max_retries)
+    result = RestRequestor::Config.parse("open_timeout" => -1, "read_timeout" => 0)
     refute result.key?(:open_timeout)
     refute result.key?(:read_timeout)
   end
@@ -309,19 +389,19 @@ class TestRestRequestorConfig < Minitest::Test
 
   def test_cascade_merges_settings_across_tiers
     Dir.mktmpdir do |dir|
-      # Env tier: sets user_agent and max_retries
+      # Env tier: sets user_agent and retry_time_limit
       env_config = File.join(dir, "env_config.yml")
-      File.write(env_config, "user_agent: BaseApp\nmax_retries: 5\n")
+      File.write(env_config, "user_agent: BaseApp\nretry_time_limit: 120\n")
 
-      # Project tier: overrides max_retries only; user_agent inherited from env tier
+      # Project tier: overrides retry_time_limit only; user_agent inherited from env tier
       FileUtils.mkdir_p(File.join(dir, "project", "config"))
-      File.write(File.join(dir, "project", "config", "rest_requestor_config.yml"), "max_retries: 2\n")
+      File.write(File.join(dir, "project", "config", "rest_requestor_config.yml"), "retry_time_limit: 30\n")
 
       orig = ENV["REST_REQUESTOR_CONFIG"]
       ENV["REST_REQUESTOR_CONFIG"] = env_config
       result = Dir.chdir(File.join(dir, "project")) { RestRequestor::Config.load }
       assert_equal "BaseApp/#{RestRequestor::VERSION}", result[:user_agent]
-      assert_equal 2, result[:max_retries]
+      assert_equal 30.0, result[:retry_time_limit]
     ensure
       orig ? ENV["REST_REQUESTOR_CONFIG"] = orig : ENV.delete("REST_REQUESTOR_CONFIG")
     end

@@ -2,7 +2,7 @@
 
 **Source:** https://github.com/jswright61/rest_requestor
 
-A minimal Ruby HTTP client built on `Net::HTTP` with no external runtime dependencies. Handles JSON requests and responses, typed error classes, exponential backoff on 503s, short retries on transient server errors, optional proxy support, and a tiered config file system.
+A minimal Ruby HTTP client built on `Net::HTTP` with no external runtime dependencies. Handles JSON requests and responses, typed error classes, brief retries of transient failures within a time limit, optional proxy support, and a tiered config file system.
 
 ## Installation
 
@@ -76,12 +76,26 @@ rr.request(url, :get, auth: -> { "Bearer #{TokenStore.current}" })
 | `:head` + 2xx | Integer status code |
 | 404 | raises `RestRequestor::NotFoundError` |
 | 429 | raises `RestRequestor::RateLimitError` |
-| 503 | Retries with exponential backoff, then raises `RestRequestor::ServiceUnavailableError` |
-| 500 / 502 / 504 | Retries `:get`, `:put`, `:delete` and `:head` up to `max_server_error_retries` times, then raises `RestRequestor::ServerError`. `:post` and `:patch` raise at once, since the server may already have acted on them |
+| 503 | Retried (any verb), then raises `RestRequestor::ServiceUnavailableError` |
+| 500 / 502 / 504 | Retried on `:get`, `:put`, `:delete` and `:head`, then raises `RestRequestor::ServerError`. `:post` and `:patch` raise at once, since the server may already have acted on them |
 | Any other 5xx | raises `RestRequestor::ServerError` |
 | Any other 4xx | raises `RestRequestor::StandardError` |
+| No response | Retried as below, then raises `RestRequestor::ConnectionError` |
 
-A server-error retry waits for the response's `Retry-After` (in seconds, capped at 30) when it gives one, and otherwise backs off as for a 503. These retries are counted separately from 503 retries.
+### Retries
+
+RestRequestor retries briefly to ride out minor glitches, then reports the failure. Whether or when to try again after that is the caller's decision.
+
+All retries share one budget: `retry_time_limit` seconds (default 300) from the start of the request. A retry waits for the response's `Retry-After` (in seconds) when it gives one, and otherwise backs off exponentially with jitter (about 2, 4, 8, 16… seconds). No wait starts if it would end past the limit, so a `Retry-After` longer than the limit raises at once. `retry_time_limit: 0` turns retries off.
+
+Retried:
+
+- **503**, on any verb.
+- **500, 502 and 504**, on idempotent verbs (`:get`, `:put`, `:delete`, `:head`).
+- **Failures before the request reached the server**, on any verb: DNS failure (`SocketError`), `Errno::ECONNREFUSED`, `Errno::EHOSTUNREACH`, `Errno::ENETUNREACH`, `Net::OpenTimeout`.
+- **Failures after the request may have reached the server**, on idempotent verbs: `Net::ReadTimeout`, `Errno::ECONNRESET`, `EOFError`.
+
+Other exceptions (an SSL error, for example) aren't retried or wrapped.
 
 The raw response object and elapsed time are always available after a request:
 
@@ -93,7 +107,18 @@ rr.elapsed  # => Float (seconds)
 
 ## Error Handling
 
-All gem errors inherit from `RestRequestor::StandardError`, which itself inherits from `::StandardError`. The exception message includes the URI, verb, response code, and body.
+All gem errors inherit from `RestRequestor::StandardError`, which itself inherits from `::StandardError`. The exception message includes the URI, verb, response code, and body, and the attempts and time taken if it retried.
+
+Each error carries what a caller needs to decide what to do next:
+
+| Method | Value |
+|---|---|
+| `status` | HTTP status code; `nil` for a `ConnectionError` |
+| `retry_after` | The response's `Retry-After` in seconds, or `nil` |
+| `attempts` | Requests made, including retries |
+| `elapsed` | Seconds from the first attempt to the error |
+
+`ServiceUnavailableError` (503) is a `ServerError`, so `rescue RestRequestor::ServerError, RestRequestor::ConnectionError` catches every failure that's likely to be transient. A `ConnectionError`'s `cause` is the underlying exception.
 
 ```ruby
 begin
@@ -102,10 +127,10 @@ rescue RestRequestor::NotFoundError
   # 404
 rescue RestRequestor::RateLimitError
   # 429 — retry logic is left to the caller; semantics vary per API
-rescue RestRequestor::ServiceUnavailableError
-  # 503 after all retries exhausted
-rescue RestRequestor::ServerError
-  # any other 5xx, after any retries
+rescue RestRequestor::ServerError => e
+  # any 5xx (503 is ServiceUnavailableError), after any retries
+rescue RestRequestor::ConnectionError => e
+  # no response (DNS, refused, unreachable, timeout), after any retries; e.cause has the details
 rescue RestRequestor::StandardError => e
   # any other non-2xx response
   puts e.message
@@ -125,7 +150,7 @@ Pass any option directly when creating an instance:
 ```ruby
 rr = RestRequestor.new(
   user_agent:    "MyApp/2.0",
-  max_retries:   3,
+  retry_time_limit: 60,
   open_timeout:  5,
   read_timeout:  15,
   logger:        Rails.logger
@@ -139,8 +164,7 @@ Initializer values take **highest** priority and override both defaults and conf
 | Option | Default | Description |
 |---|---|---|
 | `user_agent` | `nil` | See [User Agent](#user-agent) |
-| `max_retries` | `7` | Maximum 503 retry attempts |
-| `max_server_error_retries` | `2` | Maximum retries of a 500, 502 or 504 on an idempotent verb; `0` turns them off |
+| `retry_time_limit` | `300` | Seconds to keep retrying transient failures; `0` turns retries off. See [Retries](#retries) |
 | `open_timeout` | `10` | Seconds to wait for a connection |
 | `read_timeout` | `30` | Seconds to wait for a response |
 | `skip_proxy` | `true` | Bypass proxy even if configured |
@@ -169,20 +193,20 @@ $REST_REQUESTOR_CONFIG   (environment variable containing a file path)
 {project_root}/config/rest_requestor_config.yml
 ```
 
-**Example:** a global `~/.rest_requestor_config.yml` sets `user_agent`, a project's `config/rest_requestor_config.yml` sets `max_retries`. Both settings apply; the project value wins if the same key appears in both.
+**Example:** a global `~/.rest_requestor_config.yml` sets `user_agent`, a project's `config/rest_requestor_config.yml` sets `retry_time_limit`. Both settings apply; the project value wins if the same key appears in both.
 
 **Config file format:**
 
 ```yaml
 user_agent: MyApp
-max_retries: 3
+retry_time_limit: 60
 open_timeout: 5
 read_timeout: 20
 ```
 
 `user_agent` in a config file is sanitized — any character outside `[A-Za-z0-9_-]` is replaced with `_` — and `/VERSION` is appended automatically. `"My App"` becomes `"My_App/0.4.0"`.
 
-Numeric settings (`max_retries`, `open_timeout`, `read_timeout`) are ignored if zero or negative. `max_server_error_retries` accepts zero, which turns server-error retries off.
+Timeouts (`open_timeout`, `read_timeout`) are ignored if zero or negative. `retry_time_limit` accepts zero, which turns retries off, and ignores a negative value.
 
 ### Environment variables
 

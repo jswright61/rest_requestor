@@ -8,41 +8,60 @@ require_relative "rest_requestor/version"
 require_relative "rest_requestor/config"
 
 class RestRequestor
+  # Every error for a request carries what a caller needs to decide whether or when to try
+  # again: the HTTP status (nil for a connection failure), the response's Retry-After in
+  # seconds (if it gave one), how many attempts were made, and how long they took.
   class StandardError < StandardError
-    def initialize(uri, verb, resp, params = {}, msg: nil)
-      body = if resp["Content-Type"]&.include?("text/html")
-        if (m = resp.body.to_s.match(/<title>(.*)<\/title>/))
-          m[1]
-        else
-          resp.body.to_s[0..20]
-        end
-      else
-        resp.body.to_s
-      end
-      msg ||= "uri: #{uri}, Verb: #{verb}, Resp: #{resp.code} - #{resp.message}, Body: #{body}, Params: #{params}"
+    attr_reader :status, :retry_after, :attempts, :elapsed
+
+    def initialize(uri, verb, resp, params = {}, msg: nil, attempts: 1, elapsed: nil)
+      @status = resp&.code&.to_i
+      @retry_after = RestRequestor.retry_after_seconds(resp)
+      @attempts = attempts
+      @elapsed = elapsed
+      msg ||= "uri: #{uri}, Verb: #{verb}, Resp: #{resp.code} - #{resp.message}, Body: #{self.class.body_text(resp)}, Params: #{params}"
+      msg += ", Attempts: #{attempts} in #{elapsed.round(1)}s" if attempts > 1 && elapsed
       super(msg)
+    end
+
+    def self.body_text(resp)
+      return resp.body.to_s unless resp["Content-Type"]&.include?("text/html")
+
+      (m = resp.body.to_s.match(/<title>(.*)<\/title>/)) ? m[1] : resp.body.to_s[0..20]
     end
   end
 
   class RateLimitError < StandardError; end
   class NotFoundError < StandardError; end
-  class ServiceUnavailableError < StandardError; end
+  # Any 5xx
   class ServerError < StandardError; end
+  class ServiceUnavailableError < ServerError; end
+
+  # The request never got a response: DNS failure, connection refused or unreachable, or a
+  # timeout. The underlying exception is the error's cause.
+  class ConnectionError < StandardError
+    def initialize(uri, verb, exception, attempts: 1, elapsed: nil)
+      msg = "uri: #{uri}, Verb: #{verb}, #{exception.class}: #{exception.message}"
+      super(uri, verb, nil, msg: msg, attempts: attempts, elapsed: elapsed)
+    end
+  end
+
   class TooManyRedirectsError < ::StandardError; end
 
   attr_reader :resp, :elapsed, :options
 
-  # Server errors worth retrying: usually transient on the server's side
+  # Server errors worth retrying on idempotent verbs: usually transient on the server's side
   RETRYABLE_SERVER_ERRORS = [500, 502, 504].freeze
-  # Verbs safe to resend after a server error, which may have come after the server
-  # acted on the request. POST and PATCH aren't, so they raise without retrying.
+  # Verbs safe to resend after the server may have acted on the request. POST and PATCH
+  # aren't, so after a 500, 502, 504 or read timeout they raise without retrying.
   IDEMPOTENT_VERBS = [:get, :put, :delete, :head].freeze
-  # Upper bound on a server's Retry-After, in seconds
-  MAX_RETRY_AFTER = 30
+  # Failures before the request reached the server, so any verb can be resent
+  CONNECT_ERRORS = [SocketError, Errno::ECONNREFUSED, Errno::EHOSTUNREACH, Errno::ENETUNREACH, Net::OpenTimeout].freeze
+  # Failures after the request may have reached the server: idempotent verbs only
+  SENT_ERRORS = [Net::ReadTimeout, Errno::ECONNRESET, EOFError].freeze
 
   OPTION_DEFAULTS = {
-    max_retries: 7,
-    max_server_error_retries: 2,
+    retry_time_limit: 300,
     open_timeout: 10,
     read_timeout: 30,
     proxy_address: "127.0.0.1",
@@ -66,61 +85,43 @@ class RestRequestor
     end
   end
 
+  # A response's Retry-After in seconds, if it gives one (the HTTP-date form is ignored)
+  def self.retry_after_seconds(resp)
+    value = resp && resp["Retry-After"].to_s.strip
+    value.to_i if value&.match?(/\A\d+\z/)
+  end
+
   def initialize(**kw_args)
     @options = OPTION_DEFAULTS.merge(FILE_CONFIG).merge(kw_args)
     warn_no_user_agent if options[:user_agent].to_s.strip.empty?
   end
 
-  def request(uri, verb, j_params: {}, f_hash: {}, q_params: {}, auth: nil, headers: {}, body: nil, retries: 0, server_retries: 0)
+  # Retries a 503, a 500/502/504 on an idempotent verb, and a connection failure until
+  # retry_time_limit seconds have passed, then raises. Whether or when to try again after
+  # that is the caller's decision.
+  def request(uri, verb, j_params: {}, f_hash: {}, q_params: {}, auth: nil, headers: {}, body: nil)
     unless [:get, :post, :put, :delete, :patch, :head].include?(verb)
       raise ArgumentError, "Verb must be one of :get, :post, :put, :delete, :patch, :head — got #{verb.inspect}"
     end
     uri = add_query_string(uri, q_params) if q_params && !q_params.empty?
+    started = monotonic_now
+    attempts = 0
 
-    exec_req(uri, verb, j_params, f_hash, auth, headers, body)
+    loop do
+      attempts += 1
+      begin
+        exec_req(uri, verb, j_params, f_hash, auth, headers, body)
+      rescue *CONNECT_ERRORS, *SENT_ERRORS => e
+        next if retryable_exception?(e, verb) && wait_to_retry(attempts, started, nil, e.class)
 
-    case resp.code.to_i
-    when (200...300)
-      return resp.code.to_i if verb == :head
-      if resp["Content-Type"]&.include?("application/json")
-        JSON.parse(resp.body)
-      elsif resp.code.to_i == 200 && !resp.body.to_s.strip.empty?
-        begin
-          JSON.parse(resp.body.to_s)
-        rescue JSON::ParserError
-          200
-        end
-      else
-        resp.code.to_i
+        raise ConnectionError.new(uri, verb, e, attempts: attempts, elapsed: monotonic_now - started)
       end
-    when 404 then raise NotFoundError.new(uri, verb, resp, j_params)
-    when 429
-      # Caller must handle rate limits — retry semantics vary per service
-      raise RateLimitError.new(uri, verb, resp, j_params)
-    when 503
-      if retries <= options[:max_retries]
-        retries += 1
-        waitfor = retry_delay(retries)
-        options[:logger]&.info { "Retrying (#{retries}), pausing #{waitfor} seconds" }
-        sleep waitfor
-        # q_params already incorporated into uri above; omit here to avoid double-encoding
-        request(uri, verb, j_params: j_params, f_hash: f_hash, auth: auth, headers: headers, body: body, retries: retries, server_retries: server_retries)
-      else
-        raise ServiceUnavailableError.new(uri, verb, resp, j_params)
-      end
-    when *RETRYABLE_SERVER_ERRORS
-      if IDEMPOTENT_VERBS.include?(verb) && server_retries < options[:max_server_error_retries]
-        server_retries += 1
-        waitfor = retry_after || retry_delay(server_retries)
-        options[:logger]&.info { "#{resp.code} from server, retrying (#{server_retries}), pausing #{waitfor} seconds" }
-        sleep waitfor
-        request(uri, verb, j_params: j_params, f_hash: f_hash, auth: auth, headers: headers, body: body, retries: retries, server_retries: server_retries)
-      else
-        raise ServerError.new(uri, verb, resp, j_params)
-      end
-    when 500...600 then raise ServerError.new(uri, verb, resp, j_params)
-    else
-      raise StandardError.new(uri, verb, resp, j_params)
+
+      code = resp.code.to_i
+      return success_value(verb) if (200...300).cover?(code)
+      next if retryable_status?(code, verb) && wait_to_retry(attempts, started, self.class.retry_after_seconds(resp), code)
+
+      raise error_class(code).new(uri, verb, resp, j_params, attempts: attempts, elapsed: monotonic_now - started)
     end
   end
 
@@ -149,18 +150,58 @@ class RestRequestor
     Kernel.warn(msg)
   end
 
-  def retry_delay(retries)
-    # Approx seconds: 1~2.5, 2~7.5, 3~17.5, 4~37.5, 5~77.5, 6~157.5, 7~317.3
-    2**retries + rand(0..(2**retries / 2.0))
+  def success_value(verb)
+    return resp.code.to_i if verb == :head
+
+    if resp["Content-Type"]&.include?("application/json")
+      JSON.parse(resp.body)
+    elsif resp.code.to_i == 200 && !resp.body.to_s.strip.empty?
+      begin
+        JSON.parse(resp.body.to_s)
+      rescue JSON::ParserError
+        200
+      end
+    else
+      resp.code.to_i
+    end
   end
 
-  # The response's Retry-After in seconds, if it gives one (the HTTP-date form is ignored)
-  def retry_after
-    value = resp["Retry-After"].to_s.strip
-    return unless value.match?(/\A\d+\z/)
-
-    [value.to_i, MAX_RETRY_AFTER].min
+  def error_class(code)
+    case code
+    when 404 then NotFoundError
+    when 429 then RateLimitError # retry semantics vary per service, so the caller decides
+    when 503 then ServiceUnavailableError
+    when 500...600 then ServerError
+    else StandardError
+    end
   end
+
+  def retryable_status?(code, verb)
+    code == 503 || (RETRYABLE_SERVER_ERRORS.include?(code) && IDEMPOTENT_VERBS.include?(verb))
+  end
+
+  def retryable_exception?(exception, verb)
+    CONNECT_ERRORS.any? { |k| exception.is_a?(k) } || IDEMPOTENT_VERBS.include?(verb)
+  end
+
+  # Sleeps before the next attempt and returns true, or returns false if the wait would end
+  # past retry_time_limit. Waits for the server's Retry-After when it gives one.
+  def wait_to_retry(attempts, started, retry_after, reason)
+    waitfor = retry_after || retry_delay(attempts)
+    return false if monotonic_now - started + waitfor > options[:retry_time_limit].to_f
+
+    options[:logger]&.info { "#{reason}: retrying (#{attempts}), pausing #{waitfor.round(1)} seconds" }
+    sleep waitfor
+    true
+  end
+
+  def retry_delay(attempts)
+    # Seconds by attempt: 1: 2–3, 2: 4–6, 3: 8–12, 4: 16–24, 5: 32–48, 6: 64–96. Within the
+    # default 300-second limit that's at most six retries.
+    2**attempts + rand(0..(2**attempts / 2.0))
+  end
+
+  def monotonic_now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
   def add_query_string(uri, q_params)
     separator = uri.include?("?") ? "&" : "?"

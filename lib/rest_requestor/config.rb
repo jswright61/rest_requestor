@@ -44,15 +44,10 @@ class RestRequestor
         result[:proxy_probe_uri] = v.to_s.strip unless v.to_s.strip.empty?
       end
 
-      if (v = data["max_retries"] || data[:max_retries])
-        n = v.to_i
-        result[:max_retries] = n if n > 0
-      end
-
-      # Zero is allowed here: it turns server-error retries off
-      if (v = data["max_server_error_retries"] || data[:max_server_error_retries])
-        n = v.to_i
-        result[:max_server_error_retries] = n if n >= 0
+      # Zero is allowed here: it turns retries off
+      if (v = data["retry_time_limit"] || data[:retry_time_limit])
+        n = v.to_f
+        result[:retry_time_limit] = n if n >= 0
       end
 
       %i[open_timeout read_timeout].each do |key|
